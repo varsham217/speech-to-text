@@ -1,0 +1,122 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bol — live speech to text</title>
+<style>
+:root{--bg:#f6f3ee;--ink:#1d2a2a;--mute:#6b7773;--line:#d9d3c8;--card:#fffdf9;--acc:#1f5f5b;--rec:#c2412d}
+@media(prefers-color-scheme:dark){:root{--bg:#141a1a;--ink:#e9eeec;--mute:#93a29e;--line:#2b3636;--card:#1b2323;--acc:#5fb3ac;--rec:#ec6a55}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 "Noto Sans","Noto Sans Devanagari",system-ui,sans-serif}
+main{max-width:860px;margin:0 auto;padding:28px 18px 60px}
+h1{font:600 2rem/1.1 "Noto Serif Devanagari",Georgia,serif;margin:0 0 4px}
+p.sub{color:var(--mute);margin:0 0 22px}
+.live{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:18px}
+#out{min-height:110px;font-size:1.25rem;line-height:1.6;white-space:pre-wrap}
+#out.empty{color:var(--mute);font-size:1rem}
+.bar{display:flex;gap:12px;align-items:center;margin-top:14px;flex-wrap:wrap}
+button{font:inherit;border:1px solid var(--line);background:transparent;color:var(--ink);border-radius:6px;padding:8px 14px;cursor:pointer}
+button:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+#rec{background:var(--acc);color:#fff;border-color:var(--acc);font-weight:600;padding:10px 22px}
+#rec.on{background:var(--rec);border-color:var(--rec)}
+#st{color:var(--mute);font-size:.9rem}
+h2{font-size:1.1rem;margin:34px 0 10px}
+.row{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:12px 14px;margin-bottom:10px}
+.row .m{color:var(--mute);font-size:.82rem;margin-bottom:4px}
+.row .t{white-space:pre-wrap}
+.row .a{margin-top:8px;display:flex;gap:8px}
+.row .a button{padding:3px 10px;font-size:.85rem}
+textarea{width:100%;font:inherit;background:var(--bg);color:var(--ink);border:1px solid var(--line);border-radius:6px;padding:8px}
+.empty-h{color:var(--mute)}
+</style>
+</head>
+<body>
+<main>
+  <h1>बोलिए · Speak</h1>
+  <p class="sub">Talk in Hindi, English or a mix of both. Words appear as you speak.</p>
+
+  <section class="live">
+    <div id="out" class="empty">Press Start and say something…</div>
+    <div class="bar">
+      <button id="rec">Start recording</button>
+      <span id="st">Ready</span>
+    </div>
+  </section>
+
+  <h2>History</h2>
+  <div id="list"><p class="empty-h">No transcriptions yet. Your recordings will be saved here.</p></div>
+</main>
+
+<script>
+const $ = s => document.querySelector(s);
+const out = $('#out'), st = $('#st'), btn = $('#rec'), list = $('#list');
+let ws, ctx, stream, proc, running = false;
+
+/* ---------- live recording ---------- */
+btn.onclick = () => running ? stop() : start();
+
+async function start() {
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({audio: {channelCount: 1, echoCancellation: true, noiseSuppression: true}});
+  } catch (e) { st.textContent = 'Microphone blocked. Allow access and try again.'; return; }
+  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+  ws = new WebSocket(`${proto}://${location.host}/ws/transcribe`);
+  ws.binaryType = 'arraybuffer';
+  ws.onmessage = ev => {
+    const m = JSON.parse(ev.data);
+    if (m.text !== undefined) { out.textContent = m.text || '…'; out.classList.remove('empty'); }
+    if (m.type === 'final') { st.textContent = m.saved ? 'Saved' : 'Nothing heard'; loadList(); }
+  };
+  await new Promise(r => ws.onopen = r);
+  ctx = new AudioContext({sampleRate: 16000});
+  const src = ctx.createMediaStreamSource(stream);
+  proc = ctx.createScriptProcessor(4096, 1, 1);
+  proc.onaudioprocess = e => {
+    if (ws.readyState === 1) ws.send(new Float32Array(e.inputBuffer.getChannelData(0)).buffer);
+  };
+  src.connect(proc); proc.connect(ctx.destination);
+  running = true; btn.textContent = 'Stop and save'; btn.classList.add('on');
+  out.textContent = 'Listening…'; st.textContent = 'Recording';
+}
+
+function stop() {
+  running = false;
+  proc && proc.disconnect(); stream.getTracks().forEach(t => t.stop()); ctx && ctx.close();
+  ws.send('stop'); st.textContent = 'Finishing up…';
+  btn.textContent = 'Start recording'; btn.classList.remove('on');
+}
+
+/* ---------- CRUD dashboard ---------- */
+const api = '/api/transcriptions';
+const esc = s => s.replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+
+async function loadList() {
+  const rows = await (await fetch(api)).json();
+  if (!rows.length) { list.innerHTML = '<p class="empty-h">No transcriptions yet. Your recordings will be saved here.</p>'; return; }
+  list.innerHTML = rows.map(r => `
+    <div class="row" data-id="${r.id}">
+      <div class="m">${new Date(r.created_at).toLocaleString()} · ${r.duration}s · ${r.language || '—'}</div>
+      <div class="t">${esc(r.text)}</div>
+      <div class="a"><button data-act="edit">Edit</button><button data-act="del">Delete</button></div>
+    </div>`).join('');
+}
+
+list.onclick = async e => {
+  const act = e.target.dataset.act; if (!act) return;
+  const row = e.target.closest('.row'), id = row.dataset.id;
+  if (act === 'del') { await fetch(`${api}/${id}`, {method: 'DELETE'}); loadList(); }
+  if (act === 'edit') {
+    const t = row.querySelector('.t'), old = t.textContent;
+    t.innerHTML = `<textarea rows="3">${esc(old)}</textarea>`;
+    e.target.dataset.act = 'save'; e.target.textContent = 'Save changes';
+  } else if (act === 'save') {
+    const text = row.querySelector('textarea').value.trim();
+    if (text) await fetch(`${api}/${id}`, {method: 'PUT', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({text})});
+    loadList();
+  }
+};
+loadList();
+</script>
+</body>
+</html>
